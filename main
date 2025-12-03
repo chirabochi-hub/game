@@ -1,1 +1,552 @@
-main
+#!/usr/bin/env python3
+"""
+Medieval strategy sandbox with a lightweight software renderer.
+
+The simulation keeps a small medieval realm with resources, buildings, and
+seasonal turns while a CPU-only renderer projects the terrain isometrically
+with directional shadows and volumetric light shafts ("god rays"). Everything
+runs in the terminal without external dependencies.
+
+Key features
+------------
+- 3D-inspired height-map terrain and building placement for two AI factions.
+- Directional lighting with a grid-based shadow map and Lambert shading.
+- Volumetric light accumulation along the light vector to simulate god rays.
+- Isometric ASCII renderer that compresses brightness into a ramp of glyphs.
+
+This is not a full 3D engine, but it demonstrates a pipeline of geometry,
+shadowing, and volumetric effects inside a simple medieval strategy loop that
+now models villagers, barracks, and army clashes to better echo Age of Empires.
+"""
+from __future__ import annotations
+
+import math
+import random
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Iterable, List, Tuple
+
+RAMP = " .:-=+*#%@"
+RESOURCE_TYPES = ("wood", "stone", "grain", "iron")
+
+
+@dataclass
+class Vec3:
+    x: float
+    y: float
+    z: float
+
+    def __add__(self, other: "Vec3") -> "Vec3":
+        return Vec3(self.x + other.x, self.y + other.y, self.z + other.z)
+
+    def __sub__(self, other: "Vec3") -> "Vec3":
+        return Vec3(self.x - other.x, self.y - other.y, self.z - other.z)
+
+    def __mul__(self, scalar: float) -> "Vec3":
+        return Vec3(self.x * scalar, self.y * scalar, self.z * scalar)
+
+    def dot(self, other: "Vec3") -> float:
+        return self.x * other.x + self.y * other.y + self.z * other.z
+
+    def norm(self) -> "Vec3":
+        length = math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
+        if length == 0:
+            return Vec3(0, 0, 0)
+        return Vec3(self.x / length, self.y / length, self.z / length)
+
+
+@dataclass
+class Light:
+    direction: Vec3
+    color: float = 1.0
+    ambient: float = 0.15
+    volumetric_strength: float = 0.6
+
+    def normalized(self) -> "Light":
+        return Light(direction=self.direction.norm(), color=self.color, ambient=self.ambient, volumetric_strength=self.volumetric_strength)
+
+
+@dataclass
+class Building:
+    kind: str
+    height: int
+    owner: str
+
+
+@dataclass
+class ResourceNode:
+    kind: str
+    amount: int
+    richness: int
+
+    def harvest(self) -> Tuple[str, int] | None:
+        if self.amount <= 0:
+            return None
+        taken = max(1, min(self.richness, self.amount))
+        self.amount -= taken
+        return self.kind, taken
+
+
+@dataclass
+class Unit:
+    kind: str
+    position: Tuple[int, int]
+    owner: str
+    hp: int
+    attack: int
+    range: int = 1
+    assignment: ResourceNode | None = None
+
+    def is_alive(self) -> bool:
+        return self.hp > 0
+
+    def step_toward(self, target: Tuple[int, int], map_: HeightMap) -> None:
+        tx, tz = target
+        x, z = self.position
+        dx = 1 if tx > x else -1 if tx < x else 0
+        dz = 1 if tz > z else -1 if tz < z else 0
+        nx, nz = map_.clamp(x + dx, z + dz)
+        self.position = (nx, nz)
+
+    def damage(self, amount: int) -> None:
+        self.hp -= amount
+
+
+@dataclass
+class Cell:
+    height: float
+    biome: str
+    building: Building | None = None
+    resource: ResourceNode | None = None
+
+
+class HeightMap:
+    def __init__(self, width: int, depth: int, seed: int | None = None) -> None:
+        if seed is not None:
+            random.seed(seed)
+        self.width = width
+        self.depth = depth
+        self.grid: List[List[Cell]] = [[Cell(height=0.0, biome="plains") for _ in range(depth)] for _ in range(width)]
+        self._generate()
+        self._sprinkle_resources()
+
+    def _generate(self) -> None:
+        for x in range(self.width):
+            for z in range(self.depth):
+                base = random.random() * 1.5
+                hill = math.sin(x * 0.3) + math.cos(z * 0.25)
+                ridge = math.sin((x + z) * 0.15)
+                height = max(0.2, base + 0.7 * hill + 0.5 * ridge)
+                biome = "plains" if height < 1.5 else "highland" if height < 2.5 else "mountain"
+                self.grid[x][z] = Cell(height=height, biome=biome)
+
+    def _sprinkle_resources(self) -> None:
+        resource_kinds = [
+            ("wood", 28, 2),
+            ("stone", 20, 3),
+            ("grain", 24, 2),
+            ("iron", 14, 4),
+        ]
+        for kind, attempts, richness in resource_kinds:
+            for _ in range(attempts):
+                x = random.randint(0, self.width - 1)
+                z = random.randint(0, self.depth - 1)
+                cell = self.grid[x][z]
+                if cell.biome == "mountain" and kind == "grain":
+                    continue
+                if cell.resource is None and cell.building is None:
+                    amount = random.randint(12, 28)
+                    cell.resource = ResourceNode(kind=kind, amount=amount, richness=richness)
+
+    def clamp(self, x: int, z: int) -> Tuple[int, int]:
+        return max(0, min(self.width - 1, x)), max(0, min(self.depth - 1, z))
+
+    def height_at(self, x: int, z: int) -> float:
+        x, z = self.clamp(x, z)
+        return self.grid[x][z].height
+
+    def resource_at(self, x: int, z: int) -> ResourceNode | None:
+        x, z = self.clamp(x, z)
+        node = self.grid[x][z].resource
+        if node and node.amount <= 0:
+            self.grid[x][z].resource = None
+            return None
+        return node
+
+    def place_building(self, x: int, z: int, building: Building) -> None:
+        x, z = self.clamp(x, z)
+        self.grid[x][z].building = building
+        self.grid[x][z].height += building.height * 0.6
+
+    def normals(self) -> List[List[Vec3]]:
+        normals: List[List[Vec3]] = [[Vec3(0, 1, 0) for _ in range(self.depth)] for _ in range(self.width)]
+        for x in range(self.width):
+            for z in range(self.depth):
+                h_l = self.height_at(x - 1, z)
+                h_r = self.height_at(x + 1, z)
+                h_d = self.height_at(x, z - 1)
+                h_u = self.height_at(x, z + 1)
+                dx = h_l - h_r
+                dz = h_d - h_u
+                normal = Vec3(dx, 2.0, dz).norm()
+                normals[x][z] = normal
+        return normals
+
+    def nearest_resource(self, origin: Tuple[int, int], kind: str | None = None) -> Tuple[int, int] | None:
+        ox, oz = origin
+        best: Tuple[int, int] | None = None
+        best_dist = 9999
+        for x in range(self.width):
+            for z in range(self.depth):
+                node = self.resource_at(x, z)
+                if node is None:
+                    continue
+                if kind and node.kind != kind:
+                    continue
+                dist = abs(ox - x) + abs(oz - z)
+                if dist < best_dist:
+                    best = (x, z)
+                    best_dist = dist
+        return best
+
+
+@dataclass
+class Faction:
+    name: str
+    color: str
+    resources: Counter = field(default_factory=Counter)
+    controlled: List[Tuple[int, int]] = field(default_factory=list)
+    units: List["Unit"] = field(default_factory=list)
+    population_cap: int = 6
+
+    def collect_income(self) -> None:
+        passive = len(self.controlled)
+        for _ in range(passive):
+            self.resources["grain"] += 1
+        for unit in self.units:
+            if unit.kind == "villager" and unit.assignment:
+                gathered = unit.assignment.harvest()
+                if gathered:
+                    self.resources[gathered[0]] += gathered[1]
+
+    def build(self, map_: HeightMap, kind: str, position: Tuple[int, int]) -> bool:
+        costs = {
+            "keep": Counter({"stone": 4, "wood": 2, "iron": 1}),
+            "village": Counter({"wood": 3, "grain": 2}),
+            "tower": Counter({"stone": 3, "iron": 2}),
+            "barracks": Counter({"wood": 4, "stone": 3, "grain": 2}),
+        }
+        heights = {"keep": 3, "village": 1, "tower": 2, "barracks": 2}
+        cost = costs.get(kind)
+        if cost is None:
+            return False
+        if not all(self.resources[r] >= cost[r] for r in cost):
+            return False
+        for r, amt in cost.items():
+            self.resources[r] -= amt
+        map_.place_building(position[0], position[1], Building(kind=kind, height=heights[kind], owner=self.name))
+        self.controlled.append(position)
+        return True
+
+    def can_field_unit(self, kind: str) -> bool:
+        costs = {
+            "villager": Counter({"food": 0}),
+            "spearman": Counter({"wood": 1, "food": 2}),
+            "archer": Counter({"wood": 2, "grain": 1, "food": 2}),
+        }
+        cost = costs.get(kind)
+        if cost is None:
+            return False
+        if len(self.units) >= self.population_cap:
+            return False
+        for res, amt in cost.items():
+            if res == "food":
+                if self.resources["grain"] < amt:
+                    return False
+            elif self.resources[res] < amt:
+                return False
+        return True
+
+    def pay_for_unit(self, kind: str) -> None:
+        costs = {
+            "villager": Counter({"food": 0}),
+            "spearman": Counter({"wood": 1, "food": 2}),
+            "archer": Counter({"wood": 2, "grain": 1, "food": 2}),
+        }
+        cost = costs[kind]
+        for res, amt in cost.items():
+            if res == "food":
+                self.resources["grain"] -= amt
+            else:
+                self.resources[res] -= amt
+
+
+class Renderer3D:
+    def __init__(self, width: int, height: int) -> None:
+        self.width = width
+        self.height = height
+
+    def _shadow_map(self, map_: HeightMap, light: Light) -> List[List[float]]:
+        light_dir = light.direction.norm()
+        occlusion = [[0.0 for _ in range(map_.depth)] for _ in range(map_.width)]
+        step = 0.7
+        max_distance = 12
+        for x in range(map_.width):
+            for z in range(map_.depth):
+                height = map_.height_at(x, z)
+                px, pz = x, z
+                shadow = 0.0
+                distance = 0.0
+                while distance < max_distance:
+                    px -= light_dir.x * step
+                    pz -= light_dir.z * step
+                    ix, iz = map_.clamp(int(round(px)), int(round(pz)))
+                    distance += step
+                    if ix == x and iz == z:
+                        continue
+                    sample_height = map_.height_at(ix, iz)
+                    altitude = sample_height + light_dir.y * distance
+                    if altitude > height + 0.2:
+                        shadow = 1.0
+                        break
+                occlusion[x][z] = shadow
+        return occlusion
+
+    def _volumetric_term(self, map_: HeightMap, light: Light, shadow: List[List[float]], x: int, z: int) -> float:
+        light_dir = light.direction.norm()
+        strength = 0.0
+        steps = 8
+        sample_x, sample_z = float(x), float(z)
+        density = 0.09
+        for i in range(steps):
+            sample_x -= light_dir.x
+            sample_z -= light_dir.z
+            ix, iz = map_.clamp(int(round(sample_x)), int(round(sample_z)))
+            fog = math.exp(-density * i)
+            strength += fog * (1.0 - shadow[ix][iz])
+        strength /= steps
+        return strength * light.volumetric_strength
+
+    def _iso_project(self, x: int, z: int, height: float) -> Tuple[int, int]:
+        sx = x - z + self.width // 2
+        sy = (x + z) // 2
+        sy = int(sy - height * 1.4 + self.height // 4)
+        return sx, sy
+
+    def render(self, map_: HeightMap, light: Light, annotations: Iterable[Tuple[str, Tuple[int, int]]]) -> str:
+        normals = map_.normals()
+        shadow = self._shadow_map(map_, light)
+        canvas = [[" " for _ in range(self.width)] for _ in range(self.height)]
+        brightness_buffer = [[-1.0 for _ in range(self.width)] for _ in range(self.height)]
+
+        tiles: List[Tuple[int, int]] = [(x, z) for x in range(map_.width) for z in range(map_.depth)]
+        tiles.sort(key=lambda p: p[0] + p[1], reverse=True)
+
+        for x, z in tiles:
+            cell = map_.grid[x][z]
+            normal = normals[x][z]
+            lambert = max(0.0, normal.dot(light.direction.norm()))
+            in_shadow = shadow[x][z]
+            volumetric = self._volumetric_term(map_, light, shadow, x, z)
+            intensity = light.ambient + lambert * light.color * (1.0 - 0.6 * in_shadow) + volumetric
+            intensity = max(0.0, min(1.0, intensity))
+
+            screen_x, screen_y = self._iso_project(x, z, cell.height)
+            if 0 <= screen_x < self.width and 0 <= screen_y < self.height:
+                if intensity > brightness_buffer[screen_y][screen_x]:
+                    index = int(intensity * (len(RAMP) - 1))
+                    canvas[screen_y][screen_x] = RAMP[index]
+                    brightness_buffer[screen_y][screen_x] = intensity
+
+        for label, (x, z) in annotations:
+            sx, sy = self._iso_project(x, z, map_.height_at(x, z) + 0.5)
+            if 0 <= sx < self.width and 0 <= sy < self.height:
+                canvas[sy][sx] = label[0].upper()
+
+        return "\n".join("".join(row) for row in canvas)
+
+
+class MedievalStrategyGame:
+    def __init__(self, size: int = 18, seed: int | None = None) -> None:
+        self.map = HeightMap(size, size, seed=seed)
+        self.factions = [
+            Faction(name="Northrealm", color="crimson", resources=Counter({"grain": 6, "wood": 4, "stone": 3})),
+            Faction(name="Southshire", color="emerald", resources=Counter({"grain": 6, "wood": 4, "stone": 3})),
+        ]
+        self.light = Light(direction=Vec3(-0.6, 0.8, -0.4)).normalized()
+        self.turn = 1
+        self.logs: List[str] = []
+        for faction in self.factions:
+            self._seed_starting_keep(faction)
+
+    def _seed_starting_keep(self, faction: Faction) -> None:
+        site = self._choose_site(faction)
+        self.map.place_building(site[0], site[1], Building(kind="keep", height=3, owner=faction.name))
+        faction.controlled.append(site)
+        for _ in range(2):
+            villager = Unit(kind="villager", position=site, owner=faction.name, hp=18, attack=2)
+            faction.units.append(villager)
+        self.logs.append(f"{faction.name} established a starting keep at {site}")
+
+    def _choose_site(self, faction: Faction) -> Tuple[int, int]:
+        candidates = [
+            (x, z)
+            for x in range(self.map.width)
+            for z in range(self.map.depth)
+            if self.map.grid[x][z].building is None and self.map.grid[x][z].biome != "mountain"
+        ]
+        random.shuffle(candidates)
+        if not candidates:
+            return 0, 0
+        best = max(candidates, key=lambda p: self.map.height_at(*p))
+        return best
+
+    def _has_building(self, faction: Faction, kind: str) -> bool:
+        for x, z in faction.controlled:
+            building = self.map.grid[x][z].building
+            if building and building.kind == kind and building.owner == faction.name:
+                return True
+        return False
+
+    def _expand(self, faction: Faction) -> None:
+        build_order = ["village", "tower", "keep"]
+        if not self._has_building(faction, "barracks"):
+            site = self._choose_site(faction)
+            if faction.build(self.map, kind="barracks", position=site):
+                self.logs.append(f"Turn {self.turn}: {faction.name} raised a barracks at {site}")
+                return
+        for kind in build_order:
+            site = self._choose_site(faction)
+            if faction.build(self.map, kind=kind, position=site):
+                if kind == "village":
+                    faction.population_cap += 2
+                self.logs.append(f"Turn {self.turn}: {faction.name} raised a {kind} at {site}")
+                return
+        self.logs.append(f"Turn {self.turn}: {faction.name} could not afford construction")
+
+    def _assign_villagers(self, faction: Faction) -> None:
+        for unit in faction.units:
+            if unit.kind != "villager" or not unit.is_alive():
+                continue
+            if unit.assignment and unit.assignment.amount > 0:
+                continue
+            preferred = random.choice(list(RESOURCE_TYPES))
+            site = self.map.nearest_resource(unit.position, preferred)
+            if site is None:
+                unit.assignment = None
+                continue
+            node = self.map.resource_at(*site)
+            unit.assignment = node
+            unit.position = site
+
+    def _train_units(self, faction: Faction) -> None:
+        villagers = sum(1 for u in faction.units if u.kind == "villager" and u.is_alive())
+        if villagers < 6:
+            priority = ["villager", "spearman", "archer"]
+        else:
+            priority = ["spearman", "archer", "villager"]
+        for kind in priority:
+            if faction.can_field_unit(kind):
+                faction.pay_for_unit(kind)
+                stats = {
+                    "villager": (18, 2, 1),
+                    "spearman": (26, 6, 1),
+                    "archer": (22, 4, 2),
+                }
+                hp, atk, rng = stats[kind]
+                spawn = faction.controlled[-1] if faction.controlled else (0, 0)
+                faction.units.append(Unit(kind=kind, position=spawn, owner=faction.name, hp=hp, attack=atk, range=rng))
+                self.logs.append(f"Turn {self.turn}: {faction.name} trained a {kind}")
+                break
+
+    def _move_and_battle(self, acting: Faction, enemy: Faction) -> None:
+        targets = enemy.controlled[:]
+        if not targets:
+            return
+        for unit in acting.units:
+            if not unit.is_alive() or unit.kind == "villager":
+                continue
+            goal = min(targets, key=lambda t: abs(t[0] - unit.position[0]) + abs(t[1] - unit.position[1]))
+            dist = abs(goal[0] - unit.position[0]) + abs(goal[1] - unit.position[1])
+            if dist > unit.range:
+                unit.step_toward(goal, self.map)
+            enemies_here = [e for e in enemy.units if e.is_alive() and (abs(e.position[0]-unit.position[0])+abs(e.position[1]-unit.position[1]) <= unit.range)]
+            if enemies_here:
+                target = min(enemies_here, key=lambda e: e.hp)
+                target.damage(unit.attack)
+                self.logs.append(f"Turn {self.turn}: {acting.name}'s {unit.kind} struck {enemy.name}'s {target.kind}")
+        enemy.units = [u for u in enemy.units if u.is_alive()]
+        if enemy.units:
+            for unit in enemy.units:
+                if not unit.is_alive() or unit.kind == "villager":
+                    continue
+                foes = [f for f in acting.units if f.is_alive() and (abs(f.position[0]-unit.position[0])+abs(f.position[1]-unit.position[1]) <= unit.range)]
+                if foes:
+                    target = min(foes, key=lambda u: u.hp)
+                    target.damage(unit.attack)
+                    self.logs.append(f"Turn {self.turn}: {enemy.name}'s {unit.kind} countered {acting.name}'s {target.kind}")
+        acting.units = [u for u in acting.units if u.is_alive()]
+        new_claims = []
+        for unit in acting.units:
+            if unit.kind == "villager" or not unit.is_alive():
+                continue
+            if unit.position in enemy.controlled and not any(e.position == unit.position for e in enemy.units):
+                enemy.controlled.remove(unit.position)
+                acting.controlled.append(unit.position)
+                cx, cz = unit.position
+                cell = self.map.grid[cx][cz]
+                if cell.building:
+                    cell.building.owner = acting.name
+                new_claims.append(unit.position)
+        for pos in new_claims:
+            self.logs.append(f"Turn {self.turn}: {acting.name} seized a site at {pos}")
+
+    def _resolve_turn(self) -> None:
+        for faction in self.factions:
+            faction.collect_income()
+            self._assign_villagers(faction)
+            self._train_units(faction)
+            self._expand(faction)
+        self._move_and_battle(self.factions[0], self.factions[1])
+        self._move_and_battle(self.factions[1], self.factions[0])
+        self.turn += 1
+
+    def play(self, turns: int = 6) -> None:
+        for _ in range(turns):
+            self._resolve_turn()
+
+    def annotations(self) -> List[Tuple[str, Tuple[int, int]]]:
+        marks: List[Tuple[str, Tuple[int, int]]] = []
+        for x in range(self.map.width):
+            for z in range(self.map.depth):
+                node = self.map.resource_at(x, z)
+                if node:
+                    marks.append((node.kind[0], (x, z)))
+        for f in self.factions:
+            for x, z in f.controlled:
+                marks.append((f.name[0], (x, z)))
+            for unit in f.units:
+                if not unit.is_alive():
+                    continue
+                symbol = "v" if unit.kind == "villager" else "S" if unit.kind == "spearman" else "A"
+                marks.append((symbol, unit.position))
+        return marks
+
+
+def run_demo() -> None:
+    game = MedievalStrategyGame(seed=7)
+    game.play(turns=10)
+
+    renderer = Renderer3D(width=120, height=42)
+    frame = renderer.render(game.map, game.light, annotations=game.annotations())
+
+    print("=== Medieval Strategy Snapshot ===")
+    for log in game.logs:
+        print(log)
+    print("\n=== Render ===")
+    print(frame)
+    print("\nLegend: capitals mark faction control points, v/S/A mark units, and w/s/g/i mark resource deposits. Shading encodes height, shadow, and volumetric light.")
+
+
+if __name__ == "__main__":
+    run_demo()
